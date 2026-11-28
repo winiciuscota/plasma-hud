@@ -1,0 +1,12 @@
+[Unit]
+Description=Plasma HUD (menu search via rofi)
+PartOf=graphical-session.target
+After=plasma-workspace.target plasma-plasmashell.service
+
+[Service]
+ExecStart=%h/.local/lib/plasma-hud/plasma-hud
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=plasma-workspace.target

@@ -447,7 +447,9 @@ def init_rofi():
     focus = plasmahudrc.get('Colors', 'DecorationFocus', fallback=focus)
     focus_insensitive = plasmahudrc.get('Colors', 'DecorationFocusInactive', fallback=focus_insensitive)
     content_view_bg = plasmahudrc.get('Colors', 'ViewBackground', fallback=content_view_bg)
-    theme_name = plasmahudrc.get('Style', 'Theme', fallback='breeze')
+    # Default: no -theme, so rofi uses the user's own ~/.config/rofi/config.rasi.
+    # [Style] Theme=breeze generates a theme from the Plasma colours instead.
+    theme_name = plasmahudrc.get('Style', 'Theme', fallback='')
     # [General] Width=<percent of window width>; unset = window width capped at MaxWidth px
     width_pct = int(plasmahudrc.get('General', 'Width', fallback='0'))
     max_width = int(plasmahudrc.get('General', 'MaxWidth', fallback='1000'))
@@ -574,6 +576,10 @@ def get_menu():
 
     return menu_result
 
+class StaleMenu(Exception):
+    """The app regenerated its dbusmenu ids while we were reading them."""
+
+
 def try_dbusmenu_interface(wm_class, dbusmenu_bus, dbusmenu_object_path):
     # --- Get Appmenu Registrar DBus interface
     session_bus = dbus.SessionBus()
@@ -649,6 +655,8 @@ def try_dbusmenu_interface(wm_class, dbusmenu_bus, dbusmenu_object_path):
                     dbusmenu_object_iface.AboutToShow(item_id)
                     item_children = get_layout(item_id)[2]
             except dbus.exceptions.DBusException as e:
+                if 'does not refer to a menu item' in str(e):
+                    raise StaleMenu()  # app rebuilt its tree (Firefox does): start over
                 logging.debug('skipping submenu %s (%s): %s', new_path, item_id, e)
                 item_children = []
 
@@ -682,7 +690,20 @@ def try_dbusmenu_interface(wm_class, dbusmenu_bus, dbusmenu_object_path):
         logging.debug("explore_dbus_menu(root) rofi_process was terminated before nested menuitems were piped")
         return False
 
-    for item_entry in explore_dbus_menu(dbusmenu_root_item, ""):
+    def collect_menu():
+        """Walk the whole tree; restart if the app renumbers it mid-walk."""
+        for attempt in range(5):
+            dbusmenu_label_dict.clear()
+            dbusmenu_iconlabel_dict.clear()
+            blacklist.clear()
+            try:
+                return list(explore_dbus_menu(get_layout(), ""))
+            except StaleMenu:
+                logging.debug('menu rebuilt while reading it, retry %d', attempt + 1)
+                time.sleep(0.2)
+        return list(dbusmenu_iconlabel_dict.keys())  # best effort
+
+    for item_entry in collect_menu():
         write_menuitem(item_entry)
 
     logging.debug('get_layout.nested: %s', str(time.perf_counter()))
@@ -699,7 +720,14 @@ def try_dbusmenu_interface(wm_class, dbusmenu_bus, dbusmenu_object_path):
     if menu_result in dbusmenu_label_dict:
         action = dbusmenu_label_dict[menu_result]
         logging.debug('AppMenu Action : %s', str(action))
-        dbusmenu_object_iface.Event(action, 'clicked', 0, 0)
+        try:
+            dbusmenu_object_iface.Event(action, 'clicked', 0, 0)
+        except dbus.exceptions.DBusException as e:
+            # ids changed while the HUD was open: look the label up again
+            logging.debug('click failed (%s), re-reading menu', e)
+            collect_menu()
+            if menu_result in dbusmenu_label_dict:
+                dbusmenu_object_iface.Event(dbusmenu_label_dict[menu_result], 'clicked', 0, 0)
 
     # Firefox:
     # Send closed events to level 1 items to make sure nothing weird happens
@@ -1132,8 +1160,11 @@ def try_gtk_menu_interface(wm_class, menu_service=None, window_title=None, app_p
                     logging.debug(f'PID DBusMenu probe failed: {e}')
     
     # Try AT-SPI regardless of D-Bus menu service (works for KDE and some GTK apps)
-    logging.info(f"AT-SPI check: HAS_ATSPI={HAS_ATSPI}")
-    if HAS_ATSPI:
+    # Opt-in: libatspi g_error()s (abort, uncatchable) when the a11y bus misbehaves,
+    # which killed the whole daemon. Enable with [General] AtspiFallback=true.
+    atspi_enabled = str2bool(PlasmaHudConfig().get('General', 'AtspiFallback', fallback='false'))
+    logging.info(f"AT-SPI check: HAS_ATSPI={HAS_ATSPI} enabled={atspi_enabled}")
+    if HAS_ATSPI and atspi_enabled:
         logging.info("Trying AT-SPI menu parsing...")
         try:
             atspi_items = parse_atspi_menus(wm_class[0], app_pid)

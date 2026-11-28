@@ -15,6 +15,11 @@ Then bind a key to `qdbus6 com.github.zren.PlasmaHUD /PlasmaHUD com.github.zren.
 `kwinrc [ModifierOnlyShortcuts]` entry: give the command's shortcut the key sequence `Alt` via
 kglobalaccel (`setForeignShortcutKeys`), the same way Plasma binds a bare `Meta` to the launcher.
 
+It uses your own rofi config (`~/.config/rofi/config.rasi`); set `[Style] Theme=breeze` in
+`~/.config/plasmahudrc` to generate a theme from the Plasma colours instead. Firefox setup and the
+AT-SPI fallback (`[General] AtspiFallback=true`, off by default since libatspi can abort the daemon)
+are described below. `install.sh` runs the daemon as a systemd user service with `Restart=always`.
+
 The HUD opens at the top-left corner of the focused window (below the titlebar), as wide as the window
 (capped by `[General] MaxWidth=1000`, or set `Width=<percent of window>` in `~/.config/plasmahudrc`).
 
