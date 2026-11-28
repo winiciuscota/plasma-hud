@@ -1109,6 +1109,163 @@ def _find_dbusmenu_for_pid(session_bus, pid):
     return None, None
 
 
+def _atspi_hud(wm_class, app_pid, menu_service):
+    """AT-SPI menu HUD (Spotify/Chromium/Electron, apps without DBusMenu).
+    Runs in a child process (see run_atspi_hud): libatspi is not thread-safe next
+    to the dbus-python main loop and corrupted the daemon's heap."""
+    session_bus = dbus.SessionBus()
+    logging.info("Trying AT-SPI menu parsing...")
+    try:
+        atspi_items = parse_atspi_menus(wm_class[0], app_pid)
+    except Exception as e:
+        logging.error(f"AT-SPI parse failed: {e}")
+        atspi_items = []
+    
+    if atspi_items:
+        logging.info(f"Found {len(atspi_items)} menu items via AT-SPI")
+        
+        # Try to get action mappings if we have a menu service
+        action_map = {}
+        if menu_service:
+            try:
+                # Get all available actions from org.gtk.Actions interfaces
+                for i in range(10):
+                    try:
+                        obj = session_bus.get_object(menu_service, f'/org/appmenu/gtk/window/menus/menubar/{i}')
+                        actions_iface = dbus.Interface(obj, 'org.gtk.Actions')
+                        action_list = actions_iface.List()
+                        
+                        for action in action_list:
+                            action_str = str(action)
+                            # Clean up action name for matching
+                            clean = action_str.replace('-', ' ').strip()
+                            action_map[clean.lower()] = (obj, actions_iface, action_str, i)
+                            logging.debug(f"Mapped action: {action_str} -> {clean}")
+                    except:
+                        continue
+                logging.info(f"Found {len(action_map)} DBus actions")
+            except Exception as e:
+                logging.debug(f"Could not get action map: {e}")
+        
+        # Interactive loop for submenu navigation
+        current_items = atspi_items
+        while current_items:
+            init_rofi()
+            for item in current_items:
+                write_menuitem(item['label'])
+            
+            selected = get_menu()
+            logging.info(f"User selected: {selected}")
+            
+            if not selected:
+                return True  # User cancelled
+            
+            # Find the selected item (rofi returns the label without markup/padding)
+            def _norm(t):
+                return ' '.join(re.sub(r'<[^>]+>', '', t).split())
+            selected_item = None
+            for item in current_items:
+                if item['label'] == selected or _norm(item['label']) == _norm(selected):
+                    selected_item = item
+                    break
+
+            if not selected_item:
+                logging.warning("AT-SPI: selection %r matched no item (e.g. %r)", selected,
+                                current_items[0]['label'] if current_items else None)
+                return True
+            
+            menu_obj = selected_item['obj']
+            logging.info(f"Activating menu item: {selected}")
+            
+            try:
+                action = menu_obj.queryAction()
+                if action and action.nActions > 0:
+                    # Find the best action for Electron top-level items
+                    # "open" opens the dropdown, "click"/"press" for leaf items
+                    open_idx = None
+                    context_menu_idx = None
+                    click_idx = None
+                    for i in range(action.nActions):
+                        action_name = action.getName(i).lower()
+                        if action_name == 'open':
+                            open_idx = i
+                        elif 'showcontextmenu' in action_name or 'contextmenu' in action_name:
+                            context_menu_idx = i
+                        elif 'click' in action_name or 'press' in action_name:
+                            click_idx = i
+                    
+                    # "open" is the primary action for Electron dropdown menus
+                    primary_idx = open_idx if open_idx is not None else (context_menu_idx if context_menu_idx is not None else (click_idx if click_idx is not None else 0))
+                    
+                    action.doAction(primary_idx)
+                    logging.info(f"Activated menu item: {selected} via {action.getName(primary_idx)}")
+                    time.sleep(0.8)  # Wait for popup to appear
+                    
+                    # Only buttons/menus (Electron "..." style) open a dropdown worth
+                    # rescanning; a plain menu item is a leaf action, we're done.
+                    try:
+                        opens_menu = menu_obj.getRole() in (
+                            pyatspi.ROLE_PUSH_BUTTON, pyatspi.ROLE_TOGGLE_BUTTON, pyatspi.ROLE_MENU)
+                    except Exception:
+                        opens_menu = False
+                    if not opens_menu:
+                        logging.info("Leaf menu item activated")
+                        return True
+                    # Scan for popup menu items
+                    sub_items = _find_atspi_popup_items(wm_class[0])
+                    if sub_items and len(sub_items) > 0:
+                        logging.info(f"Found {len(sub_items)} submenu items")
+                        current_items = sub_items
+                        continue  # Loop back to show submenu
+                    else:
+                        # If no popup items, the action was a leaf action
+                        logging.info("No submenu items found (leaf action executed)")
+                        return True
+                else:
+                    logging.warning(f"No actions available for {selected}")
+            except Exception as e:
+                logging.error(f"Failed to activate: {e}")
+            
+            return True
+        return True
+    return False
+
+
+atspi_child = None
+
+
+def run_atspi_hud(wm_class, app_pid, menu_service):
+    """Run _atspi_hud in a child process (own session; killed as a group on toggle)."""
+    global atspi_child
+    geo = plasmaHUD.windowGeometry if plasmaHUD else None
+    cmd = [sys.executable, os.path.realpath(__file__), '--atspi-hud',
+           json.dumps({'wm_class': list(wm_class), 'app_pid': app_pid,
+                       'menu_service': menu_service, 'geometry': geo})]
+    try:
+        atspi_child = subprocess.Popen(cmd, start_new_session=True)
+        rc = atspi_child.wait()
+    finally:
+        atspi_child = None
+    if rc < 0:
+        logging.warning("AT-SPI helper died with signal %d (daemon unaffected)", -rc)
+    return rc == 0
+
+
+def atspi_child_main(payload):
+    """Entry point of the --atspi-hud child process. Exit 0 = handled."""
+    global plasmaHUD, windowTracker
+    import types
+    args = json.loads(payload)
+    plasmaHUD = types.SimpleNamespace(windowGeometry=args.get('geometry'), activeWindow=None)
+    windowTracker = types.SimpleNamespace(
+        isPlatformWayland=os.environ.get('XDG_SESSION_TYPE', '').lower() == 'wayland'
+        or 'GdkWaylandDisplay' in str(type(Gdk.Display.get_default())))
+    check_rofi_features()
+    Gtk.init()
+    ok = _atspi_hud(args['wm_class'], args.get('app_pid'), args.get('menu_service'))
+    sys.exit(0 if ok else 1)
+
+
 def try_gtk_menu_interface(wm_class, menu_service=None, window_title=None, app_pid=None):
     """Try to access GTK menus (org.gtk.Menus interface)"""
     session_bus = dbus.SessionBus()
@@ -1179,108 +1336,9 @@ def try_gtk_menu_interface(wm_class, menu_service=None, window_title=None, app_p
     atspi_enabled = str2bool(PlasmaHudConfig().get('General', 'AtspiFallback', fallback='true'))
     atspi_ok = HAS_ATSPI and atspi_enabled and atspi_bus_reachable()
     logging.info(f"AT-SPI check: HAS_ATSPI={HAS_ATSPI} enabled={atspi_enabled} usable={atspi_ok}")
-    if atspi_ok:
-        logging.info("Trying AT-SPI menu parsing...")
-        try:
-            atspi_items = parse_atspi_menus(wm_class[0], app_pid)
-        except Exception as e:
-            logging.error(f"AT-SPI parse failed: {e}")
-            atspi_items = []
-        
-        if atspi_items:
-            logging.info(f"Found {len(atspi_items)} menu items via AT-SPI")
-            
-            # Try to get action mappings if we have a menu service
-            action_map = {}
-            if menu_service:
-                try:
-                    # Get all available actions from org.gtk.Actions interfaces
-                    for i in range(10):
-                        try:
-                            obj = session_bus.get_object(menu_service, f'/org/appmenu/gtk/window/menus/menubar/{i}')
-                            actions_iface = dbus.Interface(obj, 'org.gtk.Actions')
-                            action_list = actions_iface.List()
-                            
-                            for action in action_list:
-                                action_str = str(action)
-                                # Clean up action name for matching
-                                clean = action_str.replace('-', ' ').strip()
-                                action_map[clean.lower()] = (obj, actions_iface, action_str, i)
-                                logging.debug(f"Mapped action: {action_str} -> {clean}")
-                        except:
-                            continue
-                    logging.info(f"Found {len(action_map)} DBus actions")
-                except Exception as e:
-                    logging.debug(f"Could not get action map: {e}")
-            
-            # Interactive loop for submenu navigation
-            current_items = atspi_items
-            while current_items:
-                init_rofi()
-                for item in current_items:
-                    write_menuitem(item['label'])
-                
-                selected = get_menu()
-                logging.info(f"User selected: {selected}")
-                
-                if not selected:
-                    return True  # User cancelled
-                
-                # Find the selected item
-                selected_item = None
-                for item in current_items:
-                    if item['label'] == selected:
-                        selected_item = item
-                        break
-                
-                if not selected_item:
-                    return True
-                
-                menu_obj = selected_item['obj']
-                logging.info(f"Activating menu item: {selected}")
-                
-                try:
-                    action = menu_obj.queryAction()
-                    if action and action.nActions > 0:
-                        # Find the best action for Electron top-level items
-                        # "open" opens the dropdown, "click"/"press" for leaf items
-                        open_idx = None
-                        context_menu_idx = None
-                        click_idx = None
-                        for i in range(action.nActions):
-                            action_name = action.getName(i).lower()
-                            if action_name == 'open':
-                                open_idx = i
-                            elif 'showcontextmenu' in action_name or 'contextmenu' in action_name:
-                                context_menu_idx = i
-                            elif 'click' in action_name or 'press' in action_name:
-                                click_idx = i
-                        
-                        # "open" is the primary action for Electron dropdown menus
-                        primary_idx = open_idx if open_idx is not None else (context_menu_idx if context_menu_idx is not None else (click_idx if click_idx is not None else 0))
-                        
-                        action.doAction(primary_idx)
-                        logging.info(f"Activated menu item: {selected} via {action.getName(primary_idx)}")
-                        time.sleep(0.8)  # Wait for popup to appear
-                        
-                        # Scan for popup menu items
-                        sub_items = _find_atspi_popup_items(wm_class[0])
-                        if sub_items and len(sub_items) > 0:
-                            logging.info(f"Found {len(sub_items)} submenu items")
-                            current_items = sub_items
-                            continue  # Loop back to show submenu
-                        else:
-                            # If no popup items, the action was a leaf action
-                            logging.info("No submenu items found (leaf action executed)")
-                            return True
-                    else:
-                        logging.warning(f"No actions available for {selected}")
-                except Exception as e:
-                    logging.error(f"Failed to activate: {e}")
-                
-                return True
-            return True
-    
+    if atspi_ok and run_atspi_hud(wm_class, app_pid, menu_service):
+        return True
+
     try:
         # Fallback: Try org.gtk.Menus interface (modern GTK3/4 apps like DBeaver)
         if menu_service:
@@ -1403,7 +1461,7 @@ def _hud_impl():
 
 
 def openHUD():
-    threading.Thread(target=hud).start()
+    threading.Thread(target=hud, daemon=True).start()
 
 
 BUS_NAME = 'com.github.zren.PlasmaHUD'
@@ -1421,6 +1479,13 @@ class PlasmaHUD(dbus.service.Object):
     def toggleHUD(self):
         global rofi_process, hud_lock
         logging.debug("toggleHUD.rofi_process: %s", rofi_process)
+        if atspi_child and atspi_child.poll() is None:
+            logging.debug("toggleHUD: closing AT-SPI helper")
+            try:
+                os.killpg(atspi_child.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            return
         if rofi_process and rofi_process.poll() is None:
             # hud_lock is held for as long as rofi is open, so don't gate on it here.
             logging.debug("toggleHUD.rofi_process.terminate")
@@ -1594,6 +1659,10 @@ class KWinPlasmaHUDHelper():
 
 # kwriteconfig5 --file ~/.config/kwinrc --group ModifierOnlyShortcuts --key Alt "com.github.zren.PlasmaHUD,/PlasmaHUD,com.github.zren.PlasmaHUD,toggleHUD"
 # qdbus org.kde.KWin /KWin reconfigure
+
+if __name__ == "__main__" and len(sys.argv) > 2 and sys.argv[1] == '--atspi-hud':
+    logging.basicConfig(level=os.environ.get("LOGLEVEL", "INFO"))
+    atspi_child_main(sys.argv[2])
 
 if __name__ == "__main__":
     setproctitle.setproctitle('plasma-hud')

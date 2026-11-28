@@ -43,7 +43,15 @@ The HUD opens at the top-left corner of the focused window (below the titlebar),
 - **Firefox** needs `widget.gtk.global-menu.enabled` and `widget.gtk.global-menu.wayland.enabled` set to
   `true` (about:config or `user.js`). It rebuilds its whole menu tree with new ids on every
   `opened` event, so the HUD walks it with `AboutToShow` only.
-- Chromium/Electron apps don't export menus on Wayland.
+- Apps without a DBus menu (Spotify, other Chromium/Electron apps, GTK apps without appmenu-gtk-module)
+  go through **AT-SPI** in a separate helper process (libatspi isn't thread-safe next to the daemon's
+  DBus main loop and crashed it; now a crash only ends that one HUD). Chromium only publishes its
+  accessibility tree when asked. For the Spotify Flatpak:
+  ```
+  flatpak override --user --env=ACCESSIBILITY_ENABLED=1 com.spotify.Client
+  echo --force-renderer-accessibility >> ~/.var/app/com.spotify.Client/config/spotify-flags.conf
+  ```
+  then restart Spotify.
 
 ### Testing without touching your desktop
 `test/sandbox-test.sh firefox "New Window"` runs everything in a headless nested KWin on a private
