@@ -13,13 +13,17 @@ cleanup() { kill $(jobs -p) $(bus_pids) 2>/dev/null; sleep 1; kill -9 $(bus_pids
 trap cleanup EXIT
 mkdir -p $W/kwincfg; XDG_CONFIG_HOME=$W/kwincfg kwin_wayland --virtual --no-lockscreen --no-global-shortcuts --socket $SOCK --width 1280 --height 800 >$W/kwin.log 2>&1 &
 for i in $(seq 50); do [ -S "$XDG_RUNTIME_DIR/$SOCK" ] && break; sleep 0.2; done
+if [ -n "${HUD_SHOT:-}" ]; then
+  mkdir -p $W/cfg $W/data; cp -r ~/.config/rofi ~/.config/plasmahudrc ~/.config/kdeglobals $W/cfg/ 2>/dev/null
+  export XDG_CONFIG_HOME=$W/cfg XDG_DATA_HOME=$W/data
+fi
 export WAYLAND_DISPLAY=$SOCK QT_QPA_PLATFORM=wayland GDK_BACKEND=wayland MOZ_ENABLE_WAYLAND=1
 python3 "$HERE/fake-registrar.py" >$W/registrar.log 2>&1 &
-PATH=$([ -n "${HUD_SHOT:-}" ] || echo "$HERE/bin:")$PATH LOGLEVEL=DEBUG python3 "$HERE/../usr/lib/plasma-hud/plasma-hud" >$W/hud.log 2>&1 &
+PATH=$([ -n "${HUD_SHOT:-}" ] && echo "$HERE/bin-shot:" || echo "$HERE/bin:")$PATH LOGLEVEL=DEBUG python3 "$HERE/../usr/lib/plasma-hud/plasma-hud" >$W/hud.log 2>&1 &
 sleep 2
 case $APP in
-  firefox) mkdir -p $W/prof; printf 'user_pref("widget.gtk.global-menu.enabled", true);\nuser_pref("widget.gtk.global-menu.wayland.enabled", true);\nuser_pref("browser.shell.checkDefaultBrowser", false);\nuser_pref("datareporting.policy.firstRunURL", "");\n' > $W/prof/user.js
-           firefox --new-instance --profile $W/prof about:blank >$W/app.log 2>&1 & ;;
+  firefox) mkdir -p $W/prof; printf 'user_pref("widget.gtk.global-menu.enabled", true);\nuser_pref("widget.gtk.global-menu.wayland.enabled", true);\nuser_pref("browser.shell.checkDefaultBrowser", false);\nuser_pref("datareporting.policy.firstRunURL", "");\nuser_pref("browser.aboutwelcome.enabled", false);\nuser_pref("extensions.enabledScopes", 1);\nuser_pref("extensions.autoDisableScopes", 15);\nuser_pref("browser.startup.homepage_override.mstone", "ignore");\nuser_pref("datareporting.policy.dataSubmissionPolicyBypassNotification", true);\n' > $W/prof/user.js
+           firefox --new-instance --profile $W/prof "${HUD_URL:-about:blank}" >$W/app.log 2>&1 & ;;
   *) $APP >$W/app.log 2>&1 & ;;
 esac
 APID=$!
@@ -66,9 +70,11 @@ if [ -n "${HUD_SHOT:-}" ]; then  # real rofi inside the nested session + screens
   # move the window off the origin so the corner placement is actually exercised
   cat > $W/move.js <<'JS'
 var w = workspace.activeWindow || workspace.windowList().filter(function (w) { return w.normalWindow; })[0];
-w.frameGeometry = {x: 300, y: 200, width: 700, height: 500};
+w.frameGeometry = {x: GX, y: GY, width: GW, height: GH};
 workspace.activeWindow = w;
 JS
+  read GX GY GW GH <<< "${HUD_GEOM:-300 200 700 500}"
+  sed -i "s/GX/$GX/; s/GY/$GY/; s/GW/$GW/; s/GH/$GH/" $W/move.js
   qdbus6 org.kde.KWin /Scripting org.kde.kwin.Scripting.loadScript $W/move.js >/dev/null; qdbus6 org.kde.KWin /Scripting org.kde.kwin.Scripting.start; sleep 1
   qdbus6 com.github.zren.PlasmaHUD /PlasmaHUD com.github.zren.PlasmaHUD.toggleHUD
   sleep 4; spectacle -b -n -f -o "$HUD_SHOT" >/dev/null 2>&1; sleep 2

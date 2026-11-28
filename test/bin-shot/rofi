@@ -1,0 +1,4 @@
+#!/bin/bash
+# Real rofi for screenshots; $HUD_FILTER pre-fills the search box.
+for d in ${PATH//:/ }; do [ "$d/rofi" != "$0" ] && [ -x "$d/rofi" ] && [ "$d" != "$(dirname "$0")" ] && R=$d/rofi && break; done
+exec "$R" "$@" ${HUD_FILTER:+-filter "$HUD_FILTER"}

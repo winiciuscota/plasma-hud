@@ -3,6 +3,12 @@
 > **This fork: Plasma 6 / Wayland port** (branch `plasma6-wayland`, tested on Plasma 6.8, KWin Wayland, rofi 2.1).
 > Builds on [uszie's Wayland work](https://github.com/uszie/plasma-hud) (Plasma 5) and [Zren's original](https://github.com/Zren/plasma-hud) (X11).
 
+![Firefox: searching for "zoom"](screenshots/firefox.png)
+
+| KWrite: whole menu | Okular: "presentation" |
+|---|---|
+| ![](screenshots/kwrite.png) | ![](screenshots/okular.png) |
+
 ## Plasma 6 / Wayland quick start
 
 ```
@@ -41,7 +47,10 @@ The HUD opens at the top-left corner of the focused window (below the titlebar),
 `test/sandbox-test.sh firefox "New Window"` runs everything in a headless nested KWin on a private
 DBus session bus with a fake rofi that picks the first matching entry. It prints the collected menu
 and the window count before/after. `HUD_SHOT=/tmp/hud.png test/sandbox-test.sh kwrite` uses real rofi
-and screenshots the nested session instead.
+and screenshots the nested session instead. `HUD_FILTER` pre-types a search, `HUD_GEOM="x y w h"` places the
+window, and `HUD_URL` sets Firefox's page. In screenshot mode the apps get a throwaway config, keeping only
+your rofi theme, `plasmahudrc` and `kdeglobals`. The screenshots above were made this way:
+`HUD_URL=https://en.wikipedia.org/wiki/Head-up_display HUD_FILTER=zoom HUD_GEOM="40 30 1200 740" HUD_SHOT=screenshots/firefox.png test/sandbox-test.sh firefox`
 
 ---
 
@@ -52,8 +61,6 @@ Heads-Up Display (HUD). `plasma-hud` was forked from [`mate-hud`](https://github
 
 If you are interested in Unity's other feature, locally integrated menus in window titlebars, then you may want to check out the [Material KWin decoration](https://github.com/Zren/material-decoration) which has that feature.
 
-![](https://i.imgur.com/M3YUONc.png)
-![](https://i.imgur.com/sE0i8IE.png)
 
 ## What is a HUD and why should I care?
 
