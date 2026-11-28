@@ -29,13 +29,19 @@
     text-color: @default-foreground;
 }
 
+window {
+    location: north;
+    anchor: north;
+    y-offset: 50px;
+    width: 800px;
+}
+
 #window {
     background-color: @default-background;
     border: 1;
     border-radius: 3;
     border-color: @default-border;
     padding: 7;
-    width: 100%;
 }
 
 #mainbox {

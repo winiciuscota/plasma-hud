@@ -43,7 +43,8 @@ def datafilelist(installbase, sourcebase):
 data_files = [
     ('{prefix}/lib/plasma-hud/'.format(prefix=sys.prefix), ['usr/lib/plasma-hud/plasma-hud']),
     ('/etc/xdg/autostart/', ['etc/xdg/autostart/plasma-hud.desktop']),
-]
+    ('{prefix}/share/plasma-hud/'.format(prefix=sys.prefix), glob('usr/share/plasma-hud/*')),
+] + datafilelist('{prefix}/share/plasma/plasmoids'.format(prefix=sys.prefix), 'usr/share/plasma/plasmoids')
 
 cmdclass = {
         "build" : DistUtilsExtra.command.build_extra.build_extra,

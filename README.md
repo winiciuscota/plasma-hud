@@ -1,5 +1,45 @@
 # plasma-hud
 
+> **This fork: Plasma 6 / Wayland port** (branch `plasma6-wayland`, tested on Plasma 6.8, KWin Wayland, rofi 2.1).
+> Builds on [uszie's Wayland work](https://github.com/uszie/plasma-hud) (Plasma 5) and [Zren's original](https://github.com/Zren/plasma-hud) (X11).
+
+## Plasma 6 / Wayland quick start
+
+```
+pacman -S rofi python python-dbus python-setproctitle python-xlib python-gobject
+./install.sh        # user-local, no root
+```
+
+Then bind a key to `qdbus6 com.github.zren.PlasmaHUD /PlasmaHUD com.github.zren.PlasmaHUD.toggleHUD`
+(System Settings > Shortcuts > Add Command). A bare **Alt** tap works too, but KWin 6 ignores the old
+`kwinrc [ModifierOnlyShortcuts]` entry: give the command's shortcut the key sequence `Alt` via
+kglobalaccel (`setForeignShortcutKeys`), the same way Plasma binds a bare `Meta` to the launcher.
+
+The HUD opens at the top-left corner of the focused window (below the titlebar), as wide as the window
+(capped by `[General] MaxWidth=1000`, or set `Width=<percent of window>` in `~/.config/plasmahudrc`).
+
+### How it works on Wayland
+- **Helper applet** (`com.github.plasmahud.helper`, added to a panel by `install.sh`): KWin scripts
+  can't see a window's appmenu address; libtaskmanager can. The applet pushes the active window's
+  DBusMenu service/path to the daemon as JSON (`setActiveWindowJson`).
+- **KWin script** (`kwin-plasma-hud-helper.js`): reports the active window's geometry and output, so
+  rofi's layer-shell surface can be anchored at the window's corner.
+- **Menus are only exported while someone owns `org.kde.kappmenuview`** (kded's appmenu module starts
+  `com.canonical.AppMenu.Registrar` only then). The daemon owns it, so no Global Menu applet is needed.
+  Side effect: Qt apps hide their in-window menubar (normal global-menu behaviour).
+- **Firefox** needs `widget.gtk.global-menu.enabled` and `widget.gtk.global-menu.wayland.enabled` set to
+  `true` (about:config or `user.js`). It rebuilds its whole menu tree with new ids on every
+  `opened` event, so the HUD walks it with `AboutToShow` only.
+- Chromium/Electron apps don't export menus on Wayland.
+
+### Testing without touching your desktop
+`test/sandbox-test.sh firefox "New Window"` runs everything in a headless nested KWin on a private
+DBus session bus with a fake rofi that picks the first matching entry. It prints the collected menu
+and the window count before/after. `HUD_SHOT=/tmp/hud.png test/sandbox-test.sh kwrite` uses real rofi
+and screenshots the nested session instead.
+
+---
+
 Provides a way to run menubar commands through
 [`rofi`](https://github.com/davatorium/rofi), much like the Unity 7
 Heads-Up Display (HUD). `plasma-hud` was forked from [`mate-hud`](https://github.com/ubuntu-mate/mate-hud) which was based on

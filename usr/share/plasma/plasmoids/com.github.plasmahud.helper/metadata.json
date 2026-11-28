@@ -1,0 +1,16 @@
+{
+    "KPackageStructure": "Plasma/Applet",
+    "KPlugin": {
+        "Authors": [{ "Name": "plasma-hud contributors" }],
+        "Category": "Windows and Tasks",
+        "Description": "Feeds the active window's appmenu (DBusMenu) address to plasma-hud on Wayland",
+        "EnabledByDefault": true,
+        "Icon": "search",
+        "Id": "com.github.plasmahud.helper",
+        "License": "LGPL-2.1+",
+        "Name": "Plasma HUD helper",
+        "Version": "2.0",
+        "Website": "https://github.com/Zren/plasma-hud"
+    },
+    "X-Plasma-API-Minimum-Version": "6.0"
+}

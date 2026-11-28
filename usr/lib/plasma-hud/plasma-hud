@@ -20,8 +20,21 @@ from dbus.mainloop.glib import DBusGMainLoop
 from gi.repository import Gio, GLib, Gtk, Gdk, GObject
 from Xlib import display, protocol, X, Xatom, error
 
+try:
+    import pyatspi
+    HAS_ATSPI = True
+except ImportError:
+    HAS_ATSPI = False
+    logging.warning("pyatspi not available - AT-SPI menu parsing disabled")
+
 
 ### Constants
+# Data files (rasi theme, KWin helper): next to the script, ../../share/plasma-hud, or /usr/share.
+_here = os.path.dirname(os.path.realpath(__file__))
+DATA_DIR = next((d for d in (_here,                                            # user install
+                              os.path.join(_here, '..', '..', 'share', 'plasma-hud'),  # repo / prefix
+                              '/usr/share/plasma-hud')
+                 if os.path.exists(os.path.join(d, 'kwin-plasma-hud-helper.js'))), '/usr/share/plasma-hud')
 # https://en.wikipedia.org/wiki/Whitespace_character
 NOBREAKSPACE = '\u00A0'
 EMSPACE = '\u2003'
@@ -40,6 +53,7 @@ DEFAULT_SHORTCUT_FG_COLOR = '#888888'
 supports_icons = False # Requires rofi 1.5.3
 supports_shortcuts = False # Requires rofi 1.5.5?
 rofi_process = None
+hud_lock = threading.Lock()
 show_icons = True
 show_shortcuts = True
 shortcut_fg_color = DEFAULT_SHORTCUT_FG_COLOR
@@ -285,7 +299,7 @@ def check_rofi_features():
         def version_parse(versionStr):
             logging.debug("version_parse: %s", versionStr)
             versionBytes = versionStr.encode('utf-8')
-            m = re.match(b'^(\d+).(\d+).(\d+)$', versionBytes)
+            m = re.match(rb'^(\d+).(\d+).(\d+)$', versionBytes)
             if m:
                 major = int(m.group(1))
                 minor = int(m.group(2))
@@ -297,7 +311,7 @@ def check_rofi_features():
     try:
         p = subprocess.run(['rofi', '-version'], stdout=subprocess.PIPE)
         versionStr = p.stdout.strip()
-        m = re.match(b'^Version: ((\d+).(\d+).(\d+))(-.*|$)', versionStr)
+        m = re.match(rb'^Version: ((\d+).(\d+).(\d+))(-.*|$)', versionStr)
         if m:
             versionStr = m.group(1).decode('utf-8')
             rofiVersion = version_parse(versionStr)
@@ -317,7 +331,7 @@ def rreplace(string, old, new):
 
 def create_rofi_theme(theme_name, background, foreground, content_view_bg,
                       border, focus, focus_inactive, font):
-    filename = '/usr/share/plasma-hud/' + theme_name + '.rasi'
+    filename = os.path.join(DATA_DIR, theme_name + '.rasi')
 
     try:
         with open(filename) as file:
@@ -434,6 +448,9 @@ def init_rofi():
     focus_insensitive = plasmahudrc.get('Colors', 'DecorationFocusInactive', fallback=focus_insensitive)
     content_view_bg = plasmahudrc.get('Colors', 'ViewBackground', fallback=content_view_bg)
     theme_name = plasmahudrc.get('Style', 'Theme', fallback='breeze')
+    # [General] Width=<percent of window width>; unset = window width capped at MaxWidth px
+    width_pct = int(plasmahudrc.get('General', 'Width', fallback='0'))
+    max_width = int(plasmahudrc.get('General', 'MaxWidth', fallback='1000'))
 
     theme_file = ''
     if theme_name:
@@ -476,41 +493,53 @@ def init_rofi():
     #    dpi = scale * (width_dpi + height_dpi) / 2
 
     logging.debug("init_rofi.rofi_process.pre: %s", rofi_process)
-    rofi_process = subprocess.Popen(['rofi', '-dmenu',
-        '-normal-window' if windowTracker.isPlatformWayland else '',
-        '-i', # Case insensitive filtering
-        '-location', '1',
-        '-width', '100',
-        '-p', hud_title, # Text beside filter textfield
+    
+    # Build rofi command with proper positioning
+    rofi_cmd = ['rofi', '-dmenu',
+        '-i',  # Case insensitive filtering
+        '-p', hud_title,  # Text beside filter textfield
         '-lines', str(num_lines),
         '-async-pre-read', str(num_lines),
-        '-sync' if wait_for_sync else '', # withhold display until menu entries are ready
-        '-font', font_name,
-        '-dpi' if dpi else '', str(dpi) if dpi else '',
-        '-separator-style', 'none',
-        '-hide-scrollbar',
-        '-click-to-exit',
         '-markup-rows',
-        # '-display-columns', '1,2',
-        # '-display-column-separator', '\t',
         '-show-icons' if show_icons else '',
         '-icon-theme', icon_theme,
-        # '-levenshtein-sort',
         '-sorting', 'fsf',
         '-sort' if sort_items else '-no-sort',
         '-matching', matching,
         '-line-padding', '2',
         '-kb-cancel', 'Escape',
-        '-monitor', '-2', # show in the current application
-        '-color-enabled',
-        '-color-window', bg_color +", " + borders + ", " + borders,
-        '-color-normal', bg_color +", " + fg_color + ", " + bg_color + ", " + selected_bg_color + ", " + selected_fg_color,
-        '-color-active', bg_color +", " + fg_color + ", " + bg_color + ", " + info_bg_color + ", " + info_fg_color,
-        '-color-urgent', bg_color +", " + fg_color + ", " + bg_color + ", " + error_bg_color + ", " + error_fg_color,
-        '-theme' if theme_file else '',
-        theme_file if theme_file else '',
-        ],
-        stdout=subprocess.PIPE, stdin=subprocess.PIPE)
+    ]
+    
+    if theme_file:
+        rofi_cmd += ['-theme', theme_file]
+
+    # Anchor at the target window's top-left (below the titlebar). Wayland rofi is a
+    # layer-shell surface, so place it on the window's output with offsets
+    # relative to that output. Geometry comes from the KWin helper script.
+    geo = plasmaHUD.windowGeometry if plasmaHUD else None
+    if geo:
+        try:
+            x = int(geo['x'] - geo.get('outputX', 0))
+            y = int(geo['y'] - geo.get('outputY', 0))
+            win_w = int(geo['width'])
+            if width_pct:
+                w = int(win_w * width_pct / 100)
+            else:
+                w = min(win_w, max_width)
+            w = max(w, min(win_w, 400))
+            rofi_cmd += ['-theme-str',
+                'window { location: northwest; anchor: northwest; '
+                'x-offset: %dpx; y-offset: %dpx; width: %dpx; }' % (x, y, w)]
+            if geo.get('output'):
+                rofi_cmd += ['-m', str(geo['output'])]
+            logging.debug('rofi placement: %s,%s w=%s on %s', x, y, w, geo.get('output'))
+        except (KeyError, TypeError, ValueError) as e:
+            logging.debug('bad window geometry %s: %s', geo, e)
+
+    # Remove empty strings
+    rofi_cmd = [arg for arg in rofi_cmd if arg]
+    
+    rofi_process = subprocess.Popen(rofi_cmd, stdout=subprocess.PIPE, stdin=subprocess.PIPE)
     logging.debug("init_rofi.rofi_process.post: %s", rofi_process)
 
 
@@ -545,10 +574,6 @@ def get_menu():
 
     return menu_result
 
-
-"""
-  try_dbusmenu_interface
-"""
 def try_dbusmenu_interface(wm_class, dbusmenu_bus, dbusmenu_object_path):
     # --- Get Appmenu Registrar DBus interface
     session_bus = dbus.SessionBus()
@@ -557,22 +582,33 @@ def try_dbusmenu_interface(wm_class, dbusmenu_bus, dbusmenu_object_path):
     try:
         dbusmenu_object = session_bus.get_object(dbusmenu_bus, dbusmenu_object_path)
         dbusmenu_object_iface = dbus.Interface(dbusmenu_object, 'com.canonical.dbusmenu')
-    except ValueError:
-        logging.info('Unable to access dbusmenu items.')
+    except (TypeError,ValueError):
+        logging.info('Unable to access dbusmenu items. Either the app reported as: "' + wm_class[0] + '" does not export its menu or we were unable to query kwin right.')
         return False
 
-    # --- Valid menu, so init rofi process to capture keypresses.
+    # --- Read menu first to make sure it works before starting rofi
+    def get_layout(parent_id = 0, recursion_depth = -1, property_names = ["label", "children-display"]):
+        """Returns a layout as a list of items. Each item is an array of [item_id, item_props, item_children]."""
+        try:
+            revision, layout = dbusmenu_object_iface.GetLayout(parent_id, recursion_depth, property_names)
+            return layout
+        except Exception as e:
+            logging.error(f"GetLayout failed: {e}")
+            raise
+
+    # Test getting the layout first before starting rofi
+    try:
+        logging.debug('Testing menu access...')
+        dbusmenu_root_item = get_layout()
+        logging.debug('Menu accessible, starting rofi...')
+    except Exception as e:
+        logging.error(f"Failed to get root menu layout, not starting rofi: {e}")
+        return False
+
+    # --- Menu is valid, so init rofi process to capture keypresses.
     logging.debug('init_rofi.before : %s', str(time.perf_counter()))
     init_rofi()
     logging.debug('init_rofi.after  : %s', str(time.perf_counter()))
-
-    # --- Read menu
-    def get_layout(parent_id = 0, recursion_depth = -1, property_names = ["label", "children-display"]):
-        """Returns a layout as a list of items. Each item is an array of [item_id, item_props, item_children]."""
-        revision, layout = dbusmenu_object_iface.GetLayout(parent_id, recursion_depth, property_names)
-        return layout
-
-    dbusmenu_root_item = get_layout()
     dbusmenu_label_dict = dict()
     dbusmenu_iconlabel_dict = dict()
     logging.debug('get_layout.root  : %s', str(time.perf_counter()))
@@ -603,12 +639,18 @@ def try_dbusmenu_interface(wm_class, dbusmenu_bus, dbusmenu_object_path):
             # logging.debug('shortcut %s', shortcut)
 
         if 'children-display' in item_props:
-            if 'canonical' in dbusmenu_object_path: # expand firefox
-                dbusmenu_object_iface.Event(item_id, "opened", "not used", 0)
-
-            if not item_children:
-                dbusmenu_object_iface.AboutToShow(item_id)
-                item_children = get_layout(item_id)[2]
+            try:
+                # Firefox (/com/canonical/menu): never send "opened" while exploring --
+                # it rebuilds the whole tree with new ids, invalidating everything we
+                # already read. AboutToShow populates the submenu with stable ids.
+                if 'canonical' in dbusmenu_object_path:
+                    item_children = []
+                if not item_children:
+                    dbusmenu_object_iface.AboutToShow(item_id)
+                    item_children = get_layout(item_id)[2]
+            except dbus.exceptions.DBusException as e:
+                logging.debug('skipping submenu %s (%s): %s', new_path, item_id, e)
+                item_children = []
 
             blacklist.append(new_path)
 
@@ -622,7 +664,7 @@ def try_dbusmenu_interface(wm_class, dbusmenu_bus, dbusmenu_object_path):
                 for child_entry in explore_dbus_menu(child, new_path):
                     yield child_entry
         else:
-            if new_path not in blacklist:
+            if new_path not in blacklist and not new_path.endswith('Label Empty'):
                 item_label = format_menuitem_label(new_path, shortcut)
                 dbusmenu_label_dict[item_label] = item_id
 
@@ -663,15 +705,628 @@ def try_dbusmenu_interface(wm_class, dbusmenu_bus, dbusmenu_object_path):
     # Send closed events to level 1 items to make sure nothing weird happens
     # Firefox will close the submenu items (luckily!)
     # VimFx extension wont work without this
-    dbusmenu_level1_items = dbusmenu_object_iface.GetLayout(0, 1, ["label"])[1]
-    for item in dbusmenu_level1_items[2]:
-        item_id = item[0]
-        dbusmenu_object_iface.Event(item_id, "closed", "not used", dbus.UInt32(time.time()))
+    try:
+        dbusmenu_level1_items = dbusmenu_object_iface.GetLayout(0, 1, ["label"])[1]
+        for item in dbusmenu_level1_items[2]:
+            dbusmenu_object_iface.Event(item[0], "closed", "not used", dbus.UInt32(time.time()))
+    except dbus.exceptions.DBusException as e:
+        logging.debug('closing menus failed (app gone or menu rebuilt): %s', e)
 
     return True
 
 
+def parse_atspi_menus(app_name, app_pid=None):
+    """Parse application menus using AT-SPI accessibility interface"""
+    if not HAS_ATSPI:
+        return []
+    
+    menu_items = []
+    
+    try:
+        desktop = pyatspi.Registry.getDesktop(0)
+        target_app = None
+        
+        # Find the application
+        for app in desktop:
+            try:
+                if app_name.lower() in app.name.lower():
+                    target_app = app
+                    break
+                if app_pid and hasattr(app, 'get_process_id') and app.get_process_id() == int(app_pid):
+                    target_app = app
+                    break
+            except:
+                continue
+        
+        if not target_app:
+            logging.info(f"Application {app_name} not found in AT-SPI")
+            return []
+        
+        def find_menubars(obj, depth=0):
+            """Recursively find menu bars"""
+            if depth > 10:  # Prevent infinite recursion
+                return []
+            
+            menubars = []
+            try:
+                role = obj.getRole()
+                if role == pyatspi.ROLE_MENU_BAR:
+                    menubars.append(obj)
+                    return menubars
+                
+                # Recurse into children
+                for i in range(obj.childCount):
+                    try:
+                        child = obj.getChildAtIndex(i)
+                        menubars.extend(find_menubars(child, depth + 1))
+                    except:
+                        continue
+            except:
+                pass
+            
+            return menubars
+        
+        def parse_menu(menu_obj, prefix=""):
+            """Recursively parse menu items"""
+            items = []
+            try:
+                for i in range(menu_obj.childCount):
+                    try:
+                        item = menu_obj.getChildAtIndex(i)
+                        role = item.getRole()
+                        name = item.name
+                        
+                        # Electron apps use PUSH_BUTTON roles for top-level menu items
+                        if role == pyatspi.ROLE_PUSH_BUTTON:
+                            logging.debug(f"parse_menu: found button: {name}")
+                            if name and name.strip() and name != "filler":
+                                full_label = f"{prefix}{name}" if prefix else name
+                                items.append({
+                                    'label': full_label,
+                                    'obj': item,
+                                    'action_name': None
+                                })
+                            continue
+                        
+                        # Handle both ROLE_MENU and ROLE_MENU_ITEM that have children (KDE style)
+                        if role in [pyatspi.ROLE_MENU, pyatspi.ROLE_MENU_ITEM]:
+                            # Check if this item has children (submenu)
+                            try:
+                                actual_children = item.childCount
+                                if actual_children > 0:
+                                    # This is a submenu
+                                    new_prefix = f"{prefix}{name} → " if prefix else f"{name} → "
+                                    
+                                    # Get first child to check structure
+                                    first_child = item.getChildAtIndex(0)
+                                    if first_child.getRole() == pyatspi.ROLE_POPUP_MENU:
+                                        # KDE-style: Menu item → Popup menu → actual items
+                                        popup = first_child
+                                        if popup.childCount > 0:
+                                            for k in range(popup.childCount):
+                                                try:
+                                                    popup_item = popup.getChildAtIndex(k)
+                                                    popup_role = popup_item.getRole()
+                                                    popup_name = popup_item.name
+                                                    
+                                                    if popup_role in [pyatspi.ROLE_MENU_ITEM, pyatspi.ROLE_CHECK_MENU_ITEM, pyatspi.ROLE_RADIO_MENU_ITEM]:
+                                                        if popup_name and popup_name.strip():
+                                                            full_label = f"{new_prefix}{popup_name}"
+                                                            items.append({
+                                                                'label': full_label,
+                                                                'obj': popup_item,
+                                                                'action_name': None
+                                                            })
+                                                    elif popup_role == pyatspi.ROLE_MENU:
+                                                        # Nested submenu
+                                                        items.extend(parse_menu(popup_item, new_prefix))
+                                                except:
+                                                    continue
+                                    else:
+                                        # Regular submenu, recurse normally
+                                        items.extend(parse_menu(item, new_prefix))
+                                elif role == pyatspi.ROLE_MENU_ITEM:
+                                    # Menu item without children - it's a leaf node
+                                    if name and name.strip() and name != "filler":
+                                        full_label = f"{prefix}{name}"
+                                        items.append({
+                                            'label': full_label,
+                                            'obj': item,
+                                            'action_name': None
+                                        })
+                            except:
+                                # If we can't check children, treat as leaf if it's a menu item
+                                if role == pyatspi.ROLE_MENU_ITEM and name and name.strip() and name != "filler":
+                                    full_label = f"{prefix}{name}"
+                                    items.append({
+                                        'label': full_label,
+                                        'obj': item,
+                                        'action_name': None
+                                    })
+                            
+                        elif role in [pyatspi.ROLE_CHECK_MENU_ITEM, pyatspi.ROLE_RADIO_MENU_ITEM]:
+                            if name and name.strip() and name != "filler":
+                                full_label = f"{prefix}{name}"
+                                items.append({
+                                    'label': full_label,
+                                    'obj': item,
+                                    'action_name': None
+                                })
+                        elif role == pyatspi.ROLE_SEPARATOR:
+                            pass  # Skip separators
+                    except Exception as e:
+                        continue
+            except Exception as e:
+                logging.debug(f"Error parsing menu: {e}")
+            
+            return items
+        
+        # Find all menubars
+        menubars = find_menubars(target_app)
+        logging.info(f"Found {len(menubars)} menubars via AT-SPI")
+        
+        for menubar in menubars:
+            logging.info(f"Parsing menubar with {menubar.childCount} children")
+            items = parse_menu(menubar)
+            logging.info(f"parse_menu returned {len(items)} items")
+            menu_items.extend(items)
+        
+        logging.info(f"Found {len(menu_items)} menu items via AT-SPI")
+        
+    except Exception as e:
+        logging.error(f"Error parsing AT-SPI menus: {e}")
+    
+    return menu_items
+
+
+def _find_atspi_popup_items(app_name):
+    """After activating a menu button, scan AT-SPI for the popup menu items.
+    Returns a list of {label, obj} for the popup's menu items."""
+    items = []
+    try:
+        desktop = pyatspi.Registry.getDesktop(0)
+        target_app = None
+        
+        for app in desktop:
+            try:
+                if app_name.lower() in app.name.lower():
+                    target_app = app
+                    break
+            except:
+                continue
+        
+        if not target_app:
+            return []
+        
+        def find_popup_menus(obj, depth=0):
+            if depth > 10:
+                return []
+            results = []
+            try:
+                role = obj.getRole()
+                role_name = obj.getRoleName()
+                # Look for menu (the popup) or menu item containers
+                if role == pyatspi.ROLE_MENU:
+                    results.append(obj)
+                for i in range(obj.childCount):
+                    try:
+                        child = obj.getChildAtIndex(i)
+                        results.extend(find_popup_menus(child, depth + 1))
+                    except:
+                        continue
+            except:
+                pass
+            return results
+        
+        popup_menus = find_popup_menus(target_app)
+        logging.debug(f"_find_atspi_popup_items: found {len(popup_menus)} popup menus")
+        
+        for menu in popup_menus:
+            for i in range(menu.childCount):
+                try:
+                    child = menu.getChildAtIndex(i)
+                    role = child.getRole()
+                    role_name = child.getRoleName()
+                    name = child.name
+                    
+                    if role in [pyatspi.ROLE_MENU_ITEM, pyatspi.ROLE_CHECK_MENU_ITEM, pyatspi.ROLE_RADIO_MENU_ITEM]:
+                        if name and name.strip():
+                            items.append({
+                                'label': name.strip(),
+                                'obj': child,
+                                'action_name': None
+                            })
+                    elif role == pyatspi.ROLE_PUSH_BUTTON:
+                        if name and name.strip():
+                            items.append({
+                                'label': name.strip(),
+                                'obj': child,
+                                'action_name': None
+                            })
+                    elif role == pyatspi.ROLE_SEPARATOR:
+                        pass
+                except Exception as e:
+                    logging.debug(f"Error reading popup child: {e}")
+                    continue
+        
+        logging.info(f"_find_atspi_popup_items: found {len(items)} items")
+    except Exception as e:
+        logging.error(f"_find_atspi_popup_items error: {e}")
+    
+    return items
+
+
+def parse_gtk_menus(session_bus, menu_service, path='/org/appmenu/gtk/window/menus/menubar'):
+    """Parse org.gtk.Menus interface and return menu items"""
+    menu_items = []
+    
+    # Try to collect actions from all menubar child objects
+    try:
+        # Find all child menu objects (0, 1, 2, 3, etc.)
+        base_obj = session_bus.get_object(menu_service, path)
+        introspect = dbus.Interface(base_obj, 'org.freedesktop.DBus.Introspectable')
+        xml_data = introspect.Introspect()
+        
+        import xml.etree.ElementTree as ET
+        root = ET.fromstring(xml_data)
+        
+        for child in root.findall('node'):
+            child_name = child.get('name')
+            if not (child_name and child_name.isdigit()):
+                continue
+            
+            child_path = f"{path}/{child_name}"
+            try:
+                child_obj = session_bus.get_object(menu_service, child_path)
+                actions_iface = dbus.Interface(child_obj, 'org.gtk.Actions')
+                
+                # List all actions
+                action_list = actions_iface.List()
+                for action_name in action_list:
+                    action_str = str(action_name)
+                    # Convert action names to readable labels
+                    # Actions like "-File", "-Edit", "Se-arch" → "File", "Edit", "Search"
+                    label = action_str.replace('-', ' ').strip()
+                    if label:
+                        menu_items.append({
+                            'label': label,
+                            'action': action_str,
+                            'path': child_path,
+                            'item_id': None
+                        })
+                        logging.debug(f"Found action: {action_str} → {label}")
+                
+            except Exception as e:
+                logging.debug(f"Error getting actions from {child_path}: {e}")
+                
+    except Exception as e:
+        logging.error(f"Error finding menu children: {e}")
+    
+    return menu_items
+
+
+KNOWN_DBUSMENU_PATHS = [
+    '/com/canonical/unity/gtk/menubar',
+    '/MenuBar',
+    '/MenuBar/1',
+    '/menubar',
+    '/com/canonical/menu/GTK',
+    '/org/ayatana/gtk/menubar',
+    '/com/canonical/unity/electron/menubar',
+    '/com/canonical/dbusmenu',
+    '/org/appmenu/gtk/window/menus/menubar',
+]
+
+
+def _find_dbusmenu_for_pid(session_bus, pid):
+    """Probe ALL DBus connections belonging to a PID for com.canonical.dbusmenu.
+    Returns (service_name, object_path) or (None, None).
+    Uses gdbus for timeout support since python-dbus lacks reliable timeouts."""
+    if not pid:
+        return None, None
+    try:
+        import subprocess
+        pid_int = int(pid)
+        
+        # Get list of all DBus names with their PIDs
+        result = subprocess.run(
+            ['busctl', '--user', 'list'],
+            capture_output=True, text=True, timeout=5
+        )
+        connections = []
+        for line in result.stdout.strip().split('\n'):
+            parts = line.split()
+            if len(parts) >= 2:
+                try:
+                    conn_pid = int(parts[1])  # busctl output: NAME PID PROCESS ...
+                    if conn_pid == pid_int:
+                        connections.append(parts[0])
+                except (ValueError, IndexError):
+                    continue
+        
+        logging.debug(f'_find_dbusmenu_for_pid: {len(connections)} connections for PID {pid}')
+        
+        for conn_name in connections:
+            for path in KNOWN_DBUSMENU_PATHS:
+                try:
+                    result = subprocess.run(
+                        ['gdbus', 'introspect', '--session', '--dest', conn_name,
+                         '--object-path', path, '--timeout', '3'],
+                        capture_output=True, text=True, timeout=5
+                    )
+                    if 'com.canonical.dbusmenu' in result.stdout:
+                        logging.info(f'Found dbusmenu on {conn_name} at {path} for PID {pid}')
+                        return conn_name, path
+                except subprocess.TimeoutExpired:
+                    continue
+                except Exception:
+                    continue
+        
+        logging.debug(f'_find_dbusmenu_for_pid: no dbusmenu found for PID {pid}')
+    except Exception as e:
+        logging.debug(f'_find_dbusmenu_for_pid error: {e}')
+    return None, None
+
+
+def try_gtk_menu_interface(wm_class, menu_service=None, window_title=None, app_pid=None):
+    """Try to access GTK menus (org.gtk.Menus interface)"""
+    session_bus = dbus.SessionBus()
+    
+    # If no service provided, try to find it
+    if not menu_service:
+        # Try common patterns for GTK apps
+        app_name = wm_class[0].lower().replace(' ', '')
+        app_first_word = wm_class[0].split()[0] if wm_class[0] else ""  # First word only for Eclipse
+        logging.info(f"Searching for GTK menu service for app: {wm_class[0]}, title: {window_title}")
+        logging.info(f"App name (normalized): {app_name}, first word: {app_first_word}")
+        possible_services = [
+            f'org.eclipse.swt.{app_first_word}',  # Eclipse/DBeaver (use first word only)
+            f'org.eclipse.swt.{wm_class[0].replace(" ", "")}',  # Also try full name
+            f'org.{app_name}',
+            f'com.{app_name}',
+        ]
+        logging.info(f"Trying patterns: {possible_services}")
+        
+        # Also check all services for GTK menu exports using app name or window title
+        all_services = session_bus.list_names()
+        for service in all_services:
+            service_lower = service.lower()
+            if 'mpris' in service_lower:
+                continue
+            if ':1.' in service_lower:
+                continue
+            # Match by app name or window title
+            if app_name in service_lower:
+                logging.info(f"Found match by app name: {service}")
+                possible_services.append(service)
+            elif window_title and window_title.lower() in service_lower:
+                logging.info(f"Found match by title: {service}")
+                possible_services.append(service)
+        
+        logging.info(f"Total services to try: {len(possible_services)}")
+        # Try each possible service
+        for service in possible_services:
+            logging.info(f"Trying service: {service}")
+            try:
+                obj = session_bus.get_object(service, '/org/appmenu/gtk/window/menus/menubar')
+                introspect = dbus.Interface(obj, 'org.freedesktop.DBus.Introspectable')
+                xml_data = introspect.Introspect()
+                if 'org.gtk.Menus' in xml_data or 'org.gtk.Actions' in xml_data or 'com.canonical.dbusmenu' in xml_data:
+                    menu_service = service
+                    logging.info(f"Found GTK menu service: {service}")
+                    break
+            except:
+                continue
+
+        # PID-based DBusMenu probe for Electron and other non-traditional apps
+        if not menu_service and app_pid:
+            logging.info(f"No well-known service found, probing PID {app_pid} connections for DBusMenu...")
+            pid_service, pid_path = _find_dbusmenu_for_pid(session_bus, app_pid)
+            if pid_service and pid_path:
+                logging.info(f'Found DBusMenu via PID probe: {pid_service} {pid_path}')
+                try:
+                    result = try_dbusmenu_interface(wm_class, pid_service, pid_path)
+                    if result:
+                        return True
+                except Exception as e:
+                    logging.debug(f'PID DBusMenu probe failed: {e}')
+    
+    # Try AT-SPI regardless of D-Bus menu service (works for KDE and some GTK apps)
+    logging.info(f"AT-SPI check: HAS_ATSPI={HAS_ATSPI}")
+    if HAS_ATSPI:
+        logging.info("Trying AT-SPI menu parsing...")
+        try:
+            atspi_items = parse_atspi_menus(wm_class[0], app_pid)
+        except Exception as e:
+            logging.error(f"AT-SPI parse failed: {e}")
+            atspi_items = []
+        
+        if atspi_items:
+            logging.info(f"Found {len(atspi_items)} menu items via AT-SPI")
+            
+            # Try to get action mappings if we have a menu service
+            action_map = {}
+            if menu_service:
+                try:
+                    # Get all available actions from org.gtk.Actions interfaces
+                    for i in range(10):
+                        try:
+                            obj = session_bus.get_object(menu_service, f'/org/appmenu/gtk/window/menus/menubar/{i}')
+                            actions_iface = dbus.Interface(obj, 'org.gtk.Actions')
+                            action_list = actions_iface.List()
+                            
+                            for action in action_list:
+                                action_str = str(action)
+                                # Clean up action name for matching
+                                clean = action_str.replace('-', ' ').strip()
+                                action_map[clean.lower()] = (obj, actions_iface, action_str, i)
+                                logging.debug(f"Mapped action: {action_str} -> {clean}")
+                        except:
+                            continue
+                    logging.info(f"Found {len(action_map)} DBus actions")
+                except Exception as e:
+                    logging.debug(f"Could not get action map: {e}")
+            
+            # Interactive loop for submenu navigation
+            current_items = atspi_items
+            while current_items:
+                init_rofi()
+                for item in current_items:
+                    write_menuitem(item['label'])
+                
+                selected = get_menu()
+                logging.info(f"User selected: {selected}")
+                
+                if not selected:
+                    return True  # User cancelled
+                
+                # Find the selected item
+                selected_item = None
+                for item in current_items:
+                    if item['label'] == selected:
+                        selected_item = item
+                        break
+                
+                if not selected_item:
+                    return True
+                
+                menu_obj = selected_item['obj']
+                logging.info(f"Activating menu item: {selected}")
+                
+                try:
+                    action = menu_obj.queryAction()
+                    if action and action.nActions > 0:
+                        # Find the best action for Electron top-level items
+                        # "open" opens the dropdown, "click"/"press" for leaf items
+                        open_idx = None
+                        context_menu_idx = None
+                        click_idx = None
+                        for i in range(action.nActions):
+                            action_name = action.getName(i).lower()
+                            if action_name == 'open':
+                                open_idx = i
+                            elif 'showcontextmenu' in action_name or 'contextmenu' in action_name:
+                                context_menu_idx = i
+                            elif 'click' in action_name or 'press' in action_name:
+                                click_idx = i
+                        
+                        # "open" is the primary action for Electron dropdown menus
+                        primary_idx = open_idx if open_idx is not None else (context_menu_idx if context_menu_idx is not None else (click_idx if click_idx is not None else 0))
+                        
+                        action.doAction(primary_idx)
+                        logging.info(f"Activated menu item: {selected} via {action.getName(primary_idx)}")
+                        time.sleep(0.8)  # Wait for popup to appear
+                        
+                        # Scan for popup menu items
+                        sub_items = _find_atspi_popup_items(wm_class[0])
+                        if sub_items and len(sub_items) > 0:
+                            logging.info(f"Found {len(sub_items)} submenu items")
+                            current_items = sub_items
+                            continue  # Loop back to show submenu
+                        else:
+                            # If no popup items, the action was a leaf action
+                            logging.info("No submenu items found (leaf action executed)")
+                            return True
+                    else:
+                        logging.warning(f"No actions available for {selected}")
+                except Exception as e:
+                    logging.error(f"Failed to activate: {e}")
+                
+                return True
+            return True
+    
+    try:
+        # Fallback: Try org.gtk.Menus interface (modern GTK3/4 apps like DBeaver)
+        if menu_service:
+            logging.info("Trying org.gtk.Menus interface...")
+            gtk_menu_items = parse_gtk_menus(session_bus, menu_service)
+            
+            if gtk_menu_items:
+                logging.info(f"Found {len(gtk_menu_items)} menu items via org.gtk.Menus")
+                
+                # Initialize rofi
+                init_rofi()
+                
+                # Write menu items to rofi
+                for item in gtk_menu_items:
+                    write_menuitem(item['label'])
+                
+                # Get user selection
+                selected = get_menu()
+                logging.info(f"User selected: {selected}")
+                
+                if selected:
+                    # Find the selected item and trigger its action
+                    for item in gtk_menu_items:
+                        if item['label'] == selected and item.get('action'):
+                            logging.info(f"Triggering action: {item['action']}")
+                            try:
+                                # Get the actions interface from the menu item's path
+                                # Actions are on the same object that has the Menus interface
+                                actions_obj = session_bus.get_object(menu_service, item['path'])
+                                actions_iface = dbus.Interface(actions_obj, 'org.gtk.Actions')
+                                
+                                # Activate the action
+                                action_name = item['action']
+                                if '.' in action_name:
+                                    action_name = action_name.split('.', 1)[1]  # Remove prefix like "win."
+                                
+                                # Activate with empty parameters and platform_data
+                                actions_iface.Activate(action_name, dbus.Array([], signature='v'), dbus.Dictionary({}, signature='sv'))
+                                logging.info(f"Action activated: {action_name}")
+                            except Exception as e:
+                                logging.error(f"Failed to activate action: {e}")
+                            break
+                
+                return True
+            
+            logging.info("No items from org.gtk.Menus, trying DBusMenu fallback...")
+            
+            # GTK apps using appmenu-gtk-module actually export com.canonical.dbusmenu interface
+            # Try to use the existing DBusMenu parsing code
+            logging.info(f"Attempting to parse menus from service: {menu_service}")
+            
+            # Try standard paths where appmenu-gtk-module exports menus
+            menu_paths = [
+                '/MenuBar',
+                '/com/canonical/menu',
+                '/org/appmenu/gtk/window/menus/menubar'
+            ]
+            
+            for menu_path in menu_paths:
+                try:
+                    logging.debug(f"Trying menu path: {menu_path}")
+                    result = try_dbusmenu_interface(wm_class, menu_service, menu_path)
+                    if result:
+                        return True
+                    logging.debug(f"DBusMenu returned False at {menu_path}, trying next...")
+                    continue
+                except Exception as e:
+                    logging.debug(f"Exception at {menu_path}: {e}")
+                    continue
+            
+            logging.info(f"Could not find valid DBusMenu interface for {menu_service}")
+        
+        return False
+        
+    except Exception as e:
+        logging.debug(f"Error accessing GTK menu: {e}")
+        return False
+
+
 def hud():
+    global hud_lock
+    if not hud_lock.acquire(blocking=False):
+        logging.debug("hud: could not acquire lock, another hud() is running")
+        return
+    
+    try:
+        _hud_impl()
+    finally:
+        hud_lock.release()
+
+
+def _hud_impl():
     logging.debug("\n")
     logging.debug("hud()            : %s", str(time.perf_counter()))
 
@@ -683,13 +1338,22 @@ def hud():
     logging.debug("hud: active window = %s", activeWindow)
 
     wm_class = [
-        activeWindow['appName'],
-        activeWindow['genericName']
+        activeWindow.get('appName') or '',
+        activeWindow.get('genericName') or ''
     ]
 
-    try_dbusmenu_interface(wm_class,
-                           activeWindow['applicationMenuServiceName'],
-                           activeWindow['applicationMenuObjectPath'])
+    # Try DBusMenu first (traditional interface)
+    success = try_dbusmenu_interface(wm_class,
+                           activeWindow.get('applicationMenuServiceName'),
+                           activeWindow.get('applicationMenuObjectPath'))
+    
+    # If DBusMenu failed, try GTK menus
+    if not success:
+        logging.info("DBusMenu failed, trying GTK menus...")
+        try_gtk_menu_interface(wm_class, 
+                              activeWindow.get('applicationMenuServiceName'), 
+                              activeWindow.get('title'),
+                              activeWindow.get('appPid'))
 
 
 def openHUD():
@@ -703,17 +1367,22 @@ BUS_PATH = '/PlasmaHUD'
 class PlasmaHUD(dbus.service.Object):
     def __init__(self):
         self.activeWindow = None
+        self.windowGeometry = None
         bus_name = dbus.service.BusName(BUS_NAME, bus=dbus.SessionBus())
         dbus.service.Object.__init__(self, bus_name, BUS_PATH)
 
     @dbus.service.method('com.github.zren.PlasmaHUD')
     def toggleHUD(self):
-        global rofi_process
+        global rofi_process, hud_lock
         logging.debug("toggleHUD.rofi_process: %s", rofi_process)
         if rofi_process and rofi_process.poll() is None:
+            # hud_lock is held for as long as rofi is open, so don't gate on it here.
             logging.debug("toggleHUD.rofi_process.terminate")
             rofi_process.terminate()
         else:
+            if hud_lock.locked():
+                logging.debug("toggleHUD: hud_lock is held, skipping")
+                return
             logging.debug("toggleHUD.openHUD")
             openHUD()
 
@@ -733,67 +1402,114 @@ class PlasmaHUD(dbus.service.Object):
         self.activeWindow = activeWindow
         logging.debug("PlasmaHUD: received active window = %s", self.activeWindow)
 
+    # KWin helper script reports the active window's client geometry + output.
+    @dbus.service.method('com.github.zren.PlasmaHUD', in_signature='s')
+    def setWindowGeometryJson(self, payload):
+        try:
+            self.windowGeometry = json.loads(str(payload))
+            logging.debug("PlasmaHUD: window geometry = %s", self.windowGeometry)
+        except ValueError:
+            logging.warning("setWindowGeometryJson: bad payload %r", payload)
+
+    # Plasma 6 helper plasmoid sends one JSON string (no dbus-send quoting hacks).
+    @dbus.service.method('com.github.zren.PlasmaHUD', in_signature='s')
+    def setActiveWindowJson(self, payload):
+        try:
+            info = json.loads(str(payload))
+        except ValueError:
+            logging.warning("setActiveWindowJson: bad payload %r", payload)
+            return
+        win = {k: (str(v) if v not in ('', None) else None) for k, v in info.items()}
+        if win.get('appPid'):
+            try:
+                win['appPid'] = int(win['appPid'])
+            except ValueError:
+                pass
+        self.activeWindow = win
+        logging.debug("PlasmaHUD: received active window = %s", self.activeWindow)
+
 
 class WindowTracker():
     def __init__(self):
         display = Gdk.Display.get_default()
-        if 'GdkWaylandDisplay' in str(type(display)):
+        if os.environ.get('XDG_SESSION_TYPE', '').lower() == "wayland" or 'GdkWaylandDisplay' in str(type(display)):
             self.isPlatformWayland = True
-            self.__HUDHelper = KWinPlasmaHUDHelper()
+            self.__ewmh = None
+            self.__HUDHelper = None
+            try:
+                self.__HUDHelper = KWinPlasmaHUDHelper()
+            except Exception as e:
+                logging.warning("KWinPlasmaHUDHelper init failed: %s, falling back to X11 EWMH", e)
+                self.__ewmh = EWMH()
         else:
             self.isPlatformWayland = False
+            self.__HUDHelper = None
             self.__ewmh = EWMH()
 
     def getActiveWindow(self):
         if self.isPlatformWayland:
-            return plasmaHUD.activeWindow
+            win = plasmaHUD.activeWindow
+            if win is not None:
+                return win
+            if self.__ewmh is not None:
+                return self._getActiveWindowX11()
+            return None
         else:
-            window = self.__ewmh.getActiveWindow()
-            if window is None:
-                logging.debug('ewmh.getActiveWindow returned None, giving up')
-                return None
+            return self._getActiveWindowX11()
 
-            winId = self.__ewmh.getProperty('_NET_ACTIVE_WINDOW')[0]
-            title = self.__ewmh.getProperty('_NET_WM_NAME', window)
-            appPid = self.__ewmh.getProperty('_NET_WM_PID', window)[0]
-            wm_class = self.__ewmh.getProperty('WM_CLASS', window)
-            if wm_class:
-                wm_class = wm_class.split('\x00')
-                # split creates an empty 3rd token after the second null \x00.
-                if len(wm_class) == 3:
-                    wm_class = wm_class[0:2]
-            if not wm_class or len(wm_class) != 2:
-                wm_class = ['', '']
+    def _getActiveWindowX11(self):
+        window = self.__ewmh.getActiveWindow()
+        if window is None:
+            logging.debug('ewmh.getActiveWindow returned None, giving up')
+            return None
 
-            serviceName = self.__ewmh.getProperty('_KDE_NET_WM_APPMENU_SERVICE_NAME', window)
-            objectPath = self.__ewmh.getProperty('_KDE_NET_WM_APPMENU_OBJECT_PATH', window)
+        winId = self.__ewmh.getProperty('_NET_ACTIVE_WINDOW')[0]
+        title = self.__ewmh.getProperty('_NET_WM_NAME', window)
+        appPid = self.__ewmh.getProperty('_NET_WM_PID', window)[0]
+        wm_class = self.__ewmh.getProperty('WM_CLASS', window)
+        if wm_class:
+            wm_class = wm_class.split('\x00')
+            if len(wm_class) == 3:
+                wm_class = wm_class[0:2]
+        if not wm_class or len(wm_class) != 2:
+            wm_class = ['', '']
 
-            return {
-                'winId': winId,
-                'title': title,
-                'appPid': appPid,
-                'appName': wm_class[0],
-                'genericName': wm_class[1],
-                'applicationMenuServiceName': serviceName,
-                'applicationMenuObjectPath': objectPath
-            }
+        serviceName = self.__ewmh.getProperty('_KDE_NET_WM_APPMENU_SERVICE_NAME', window)
+        objectPath = self.__ewmh.getProperty('_KDE_NET_WM_APPMENU_OBJECT_PATH', window)
+
+        return {
+            'winId': winId,
+            'title': title,
+            'appPid': appPid,
+            'appName': wm_class[0],
+            'genericName': wm_class[1],
+            'applicationMenuServiceName': serviceName,
+            'applicationMenuObjectPath': objectPath
+        }
 
 
-SCRIPT_PATH = '/usr/share/plasma-hud/kwin-plasma-hud-helper.js'
+SCRIPT_PATH = os.path.join(DATA_DIR, 'kwin-plasma-hud-helper.js')
 
 
 class KWinPlasmaHUDHelper():
     def __init__(self):
-        bus = dbus.SessionBus()
-        dbusObject = bus.get_object('org.kde.KWin', '/Scripting')
-        self.dbusObjectIface = dbus.Interface(dbusObject, 'org.kde.kwin.Scripting')
+        self._initialized = False
+        try:
+            bus = dbus.SessionBus()
+            dbusObject = bus.get_object('org.kde.KWin', '/Scripting')
+            self.dbusObjectIface = dbus.Interface(dbusObject, 'org.kde.kwin.Scripting')
 
-        if self.__isScriptLoaded():
-            self.__unloadScript()
-        self.__loadScript()
-        self.__startScript()
+            if self.__isScriptLoaded():
+                self.__unloadScript()
+            self.__loadScript()
+            self.__startScript()
+            self._initialized = True
+        except Exception as e:
+            logging.warning("KWin script init failed, window tracking may be limited: %s", e)
 
     def __del__(self):
+        if not self._initialized:
+            return
         try:
             self.__unloadScript()
         except dbus.exceptions.DBusException as e:
@@ -802,17 +1518,33 @@ class KWinPlasmaHUDHelper():
 
     def __loadScript(self):
         logging.debug("KWinPlasmaHUDHelper.__loadScript")        
-        return self.dbusObjectIface.loadScript(SCRIPT_PATH)
+        try:
+            return self.dbusObjectIface.loadScript(SCRIPT_PATH)
+        except Exception as e:
+            logging.warning("Failed to load KWin script: %s", e)
+            raise
 
     def __unloadScript(self):
         logging.debug("KWinPlasmaHUDHelper.__unloadScript")
-        return self.dbusObjectIface.unloadScript(SCRIPT_PATH)
+        try:
+            return self.dbusObjectIface.unloadScript(SCRIPT_PATH)
+        except Exception as e:
+            logging.debug("Failed to unload KWin script: %s", e)
 
     def __isScriptLoaded(self):
-        return self.dbusObjectIface.isScriptLoaded(SCRIPT_PATH)
+        try:
+            return self.dbusObjectIface.isScriptLoaded(SCRIPT_PATH)
+        except Exception as e:
+            logging.debug("isScriptLoaded failed: %s", e)
+            return False
 
     def __startScript(self):
-        return self.dbusObjectIface.start()
+        logging.debug("KWinPlasmaHUDHelper.__startScript")
+        try:
+            return self.dbusObjectIface.start()
+        except Exception as e:
+            logging.warning("Failed to start KWin script: %s", e)
+            raise
 
 # kwriteconfig5 --file ~/.config/kwinrc --group ModifierOnlyShortcuts --key Alt "com.github.zren.PlasmaHUD,/PlasmaHUD,com.github.zren.PlasmaHUD,toggleHUD"
 # qdbus org.kde.KWin /KWin reconfigure
@@ -828,6 +1560,15 @@ if __name__ == "__main__":
     DBusGMainLoop(set_as_default=True)
 
     plasmaHUD = PlasmaHUD()
+
+    # Plasma 6: kded's appmenu module only runs the com.canonical.AppMenu.Registrar
+    # (which makes Qt/GTK apps export their menubars) while something owns
+    # org.kde.kappmenuview -- normally the Global Menu applet or the titlebar
+    # app-menu button. Own it ourselves so the HUD works without either.
+    try:
+        kappmenuview_name = dbus.service.BusName('org.kde.kappmenuview', dbus.SessionBus(), do_not_queue=True)
+    except dbus.exceptions.NameExistsException:
+        kappmenuview_name = None  # a global menu consumer already owns it
 
     try:
         windowTracker = WindowTracker()

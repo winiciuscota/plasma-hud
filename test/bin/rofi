@@ -1,0 +1,15 @@
+#!/usr/bin/env python3
+# Fake rofi for sandbox tests: records the menu plasma-hud pipes in and "selects"
+# the first entry whose plain text contains $HUD_PICK. Never opens a window.
+import os, re, sys
+if '-version' in sys.argv:
+    print('Version: 2.1.1'); sys.exit(0)
+lines = [l.rstrip('\n') for l in sys.stdin]
+labels = [l.split(' \x00icon\x1f')[0] for l in lines]
+with open(os.environ.get('HUD_DUMP', '/dev/null'), 'w') as f:
+    f.write('\n'.join(re.sub('<[^>]+>', '', l) for l in labels) + '\n')
+pick = os.environ.get('HUD_PICK', '')
+for l in labels:
+    plain = re.sub('<[^>]+>', '', l).replace(' ', ' ')
+    if pick and pick in plain:
+        print(l); break
