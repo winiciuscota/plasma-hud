@@ -8,8 +8,12 @@ set -u
 APP=${1:-firefox}; export HUD_PICK=${2:-New Window}
 HERE=$(cd "$(dirname "$0")" && pwd); W=${HUD_TEST_DIR:-$(mktemp -d)}; mkdir -p "$W"; export HUD_DUMP=$W/menu.txt
 SOCK=hudtest-$$; unset DISPLAY
+# Own runtime dir: services started inside (at-spi bus, document portal, rofi.pid,
+# pipewire...) must never replace the real session's sockets in /run/user/$UID.
+export XDG_RUNTIME_DIR=$W/run; mkdir -p -m 700 "$XDG_RUNTIME_DIR"
+export NO_AT_BRIDGE=1 GTK_A11Y=none QT_LINUX_ACCESSIBILITY_ALWAYS_ON=0
 bus_pids() { for d in /proc/[0-9]*; do grep -qzx "DBUS_SESSION_BUS_ADDRESS=$DBUS_SESSION_BUS_ADDRESS" $d/environ 2>/dev/null && [ ${d#/proc/} != $$ ] && echo ${d#/proc/}; done; }
-cleanup() { kill $(jobs -p) $(bus_pids) 2>/dev/null; sleep 1; kill -9 $(bus_pids) 2>/dev/null; [ -z "${HUD_TEST_DIR:-}" ] && rm -rf "$W"; }
+cleanup() { kill $(jobs -p) $(bus_pids) 2>/dev/null; sleep 1; kill -9 $(bus_pids) 2>/dev/null; fusermount3 -uz "$W/run/doc" 2>/dev/null; [ -z "${HUD_TEST_DIR:-}" ] && rm -rf "$W"; }
 trap cleanup EXIT
 mkdir -p $W/kwincfg; XDG_CONFIG_HOME=$W/kwincfg kwin_wayland --virtual --no-lockscreen --no-global-shortcuts --socket $SOCK --width 1280 --height 800 >$W/kwin.log 2>&1 &
 for i in $(seq 50); do [ -S "$XDG_RUNTIME_DIR/$SOCK" ] && break; sleep 0.2; done

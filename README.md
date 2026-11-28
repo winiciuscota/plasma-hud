@@ -23,7 +23,9 @@ kglobalaccel (`setForeignShortcutKeys`), the same way Plasma binds a bare `Meta`
 
 It uses your own rofi config (`~/.config/rofi/config.rasi`); set `[Style] Theme=breeze` in
 `~/.config/plasmahudrc` to generate a theme from the Plasma colours instead. Firefox setup and the
-AT-SPI fallback (`[General] AtspiFallback=true`, off by default since libatspi can abort the daemon)
+AT-SPI fallback for apps without a DBus menu (Spotify, Chromium, Electron; needs
+`gsettings set org.gnome.desktop.interface toolkit-accessibility true`, on by default, `[General] AtspiFallback=false`
+turns it off; the a11y bus is probed first because libatspi aborts the process when it is unreachable)
 are described below. `install.sh` runs the daemon as a systemd user service with `Restart=always`.
 
 The HUD opens at the top-left corner of the focused window (below the titlebar), as wide as the window

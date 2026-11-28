@@ -743,6 +743,19 @@ def try_dbusmenu_interface(wm_class, dbusmenu_bus, dbusmenu_object_path):
     return True
 
 
+def atspi_bus_reachable():
+    """True if the accessibility bus accepts connections (else libatspi would abort)."""
+    try:
+        addr = dbus.SessionBus().get_object('org.a11y.Bus', '/org/a11y/bus').GetAddress(
+            dbus_interface='org.a11y.Bus', timeout=2)
+        conn = dbus.bus.BusConnection(str(addr))
+        conn.close()
+        return True
+    except Exception as e:
+        logging.warning("accessibility bus unreachable, skipping AT-SPI: %s", e)
+        return False
+
+
 def parse_atspi_menus(app_name, app_pid=None):
     """Parse application menus using AT-SPI accessibility interface"""
     if not HAS_ATSPI:
@@ -1160,11 +1173,13 @@ def try_gtk_menu_interface(wm_class, menu_service=None, window_title=None, app_p
                     logging.debug(f'PID DBusMenu probe failed: {e}')
     
     # Try AT-SPI regardless of D-Bus menu service (works for KDE and some GTK apps)
-    # Opt-in: libatspi g_error()s (abort, uncatchable) when the a11y bus misbehaves,
-    # which killed the whole daemon. Enable with [General] AtspiFallback=true.
-    atspi_enabled = str2bool(PlasmaHudConfig().get('General', 'AtspiFallback', fallback='false'))
-    logging.info(f"AT-SPI check: HAS_ATSPI={HAS_ATSPI} enabled={atspi_enabled}")
-    if HAS_ATSPI and atspi_enabled:
+    # AT-SPI is the only way into apps without a DBusMenu (Spotify/Chromium/Electron).
+    # libatspi g_error()s (abort, uncatchable) when the a11y bus is unreachable, so
+    # probe the bus with dbus-python first. Disable with [General] AtspiFallback=false.
+    atspi_enabled = str2bool(PlasmaHudConfig().get('General', 'AtspiFallback', fallback='true'))
+    atspi_ok = HAS_ATSPI and atspi_enabled and atspi_bus_reachable()
+    logging.info(f"AT-SPI check: HAS_ATSPI={HAS_ATSPI} enabled={atspi_enabled} usable={atspi_ok}")
+    if atspi_ok:
         logging.info("Trying AT-SPI menu parsing...")
         try:
             atspi_items = parse_atspi_menus(wm_class[0], app_pid)
